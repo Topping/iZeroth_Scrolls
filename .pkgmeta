@@ -1,0 +1,11 @@
+package-as: iZeroth_Scrolls
+enable-nolib-creation: no
+
+required-dependencies:
+  - izeroth
+  - aznet
+
+ignore:
+  - .github
+  - .gitignore
+  - .pkgmeta

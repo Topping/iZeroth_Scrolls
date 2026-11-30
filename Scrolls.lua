@@ -8,10 +8,30 @@
 --    * Full nested comment trees, inline reply composer, author-signed deletes,
 --      local muting, push notifications on replies/@mentions, and a live AzNet
 --      Mesh & Identity inspector.
+--  Uses only the public AzNet SDK (API_VERSION >= 1): every read and write goes
+--  through the "scrolls" app handle from AzNet.RegisterApp, obtained in OnReady.
+--  Before AzNet is ready (or if registration fails) the app shows an empty,
+--  read-only feed.
 -------------------------------------------------------------------------------
 local Z = iZeroth
 local A = AzNet
-if type(Z) ~= "table" or type(Z.RegisterApp) ~= "function" or type(A) ~= "table" then return end
+if type(Z) ~= "table" or type(Z.RegisterApp) ~= "function" then return end
+if type(A) ~= "table" or type(A.OnReady) ~= "function" or type(A.RegisterApp) ~= "function"
+    or (tonumber(A.API_VERSION) or 0) < 1 then
+    if type(A) == "table" and type(Z.Print) == "function" then
+        Z.Print("Scrolls needs a newer AzNet (SDK API_VERSION 1 or later).")
+    end
+    return
+end
+
+local APP_ID = "scrolls"
+local FRESH_SECS = 900       -- only badge/notify for items this new (sync backfills older ones)
+local SYNC_DEBOUNCE = 10     -- seconds between manual Mesh "Sync" presses
+local REPAINT_EVERY = 0.5    -- event-driven repaints are coalesced to this rate
+local WIDGET_EVERY = 10      -- home widget re-queries at most this often (unless a post changes)
+local app = nil              -- AzNet app handle (dot-call), set in OnReady
+local appErr = nil           -- RegisterApp error, if it failed
+local myId = nil             -- cached AzNet.Identity()
 
 local K = Z.Kit
 local C, KA, SIZE = K.C, K.A, K.SIZE
@@ -68,6 +88,99 @@ local function isAppVisible()
     return Z.IsShown() and Z.App() == "scrolls"
 end
 
+-------------------------------------------------------------------------------
+--  AzNet access (nil-safe before ready)
+-------------------------------------------------------------------------------
+local function identity()
+    if not myId then myId = A.Identity() end   -- nil before ready
+    return myId
+end
+local function myAuthor() local id = identity(); return id and id.author end
+local function myShort() local id = identity(); return id and id.shortAuthor end
+
+local function query(opts)
+    if not app then return {} end
+    local r = app.QueryPosts(opts)
+    return type(r) == "table" and r or {}
+end
+
+local function getThread(id)
+    if not (app and id) then return nil end
+    return app.GetThread(id)
+end
+
+-- "s/Market " -> "market"; trim + lowercase before stripping s/ or r/, as AzNet does
+local function normBoard(s)
+    if type(s) ~= "string" then return "" end
+    local b = string.lower((gsub(s, "^%s*(.-)%s*$", "%1")))
+    b = (gsub(b, "^[sr]/", ""))
+    return A.SanitizeSlug(b, 20)
+end
+
+-- A deep-link string that is a board: "market", "s/Market". Post ids (mixed-case
+-- base64 such as "ITa7yqzcsGUo") are not, unless written with an s/ or r/ prefix.
+local function boardFromLink(s)
+    if type(s) ~= "string" then return nil end
+    local raw = (gsub(s, "^%s*(.-)%s*$", "%1"))
+    local b = normBoard(raw)
+    if b == "" then return nil end
+    if b == raw or find(string.lower(raw), "^[sr]/") then return b end
+    return nil
+end
+
+-------------------------------------------------------------------------------
+--  Soft posting budget. Gossip peers store at most QUOTA_UNVERIFIED_PER_APP
+--  posts + replies per author per app over TTL_SECONDS; past that our scrolls
+--  stop spreading. Posts are counted from the store; replies from a local log
+--  (the SDK has no "replies by author" query).
+-------------------------------------------------------------------------------
+local BUDGET_WARN = 3   -- warn when this many (or fewer) are left
+
+local function limits()
+    local L = type(A.LIMITS) == "table" and A.LIMITS or {}
+    return Num(L.QUOTA_UNVERIFIED_PER_APP) or 20, Num(L.TTL_SECONDS) or 1209600
+end
+
+local function replyLog(author, since)
+    local d = db()
+    if type(d.replyLog) ~= "table" then d.replyLog = {} end
+    local list = type(d.replyLog[author]) == "table" and d.replyLog[author] or {}
+    local keep = {}
+    for _, ts in ipairs(list) do
+        if type(ts) == "number" and ts >= since then keep[#keep + 1] = ts end
+    end
+    d.replyLog[author] = keep
+    return keep
+end
+
+-- used, cap: our scrolls items (posts + logged replies) within the TTL window
+local function budget()
+    local cap, ttl = limits()
+    local me = myAuthor()
+    if not (app and me) then return 0, cap end
+    local since = A.Now() - ttl
+    local posts = query({ author = me, since = since, sort = "new", limit = cap + 1 })
+    return #posts + #replyLog(me, since), cap
+end
+
+local function budgetFullText(cap)
+    return format("Posting budget used (%d scrolls + replies per 14 days). It frees up as your old scrolls expire.", cap)
+end
+
+local function isFresh(v)
+    return type(v) == "table" and type(v.ts) == "number" and A.Now() - v.ts <= FRESH_SECS
+end
+
+local function errText(err)
+    if err == "not_ready" then return "AzNet is still starting…" end
+    return tostring(err or "Could not publish")
+end
+
+local function notReadyText()
+    if appErr then return "Scrolls could not join AzNet: " .. appErr end
+    return "AzNet is still starting…"
+end
+
 local function ago(ts)
     local d = max(0, A.Now() - (ts or A.Now()))
     if d < 45 then return "now" end
@@ -120,9 +233,10 @@ end
 local paintAll -- forward
 
 local function toggleVote(targetId, dir)
-    local cur = A.GetScore(targetId).myVote
+    if not app then return end
+    local cur = app.GetScore(targetId).myVote
     local nextVal = (cur == dir) and 0 or dir
-    A.Vote(targetId, nextVal)
+    app.Vote(targetId, nextVal)
     paintAll()
 end
 
@@ -155,6 +269,7 @@ local function openThread(postId)
     st.threadId = postId
     st.replyParentId = nil
     st.replyParentWho = nil
+    st.commentStatus = nil
     if ui.threadContent then ui.threadContent.Reset() end
     setMode("thread")
 end
@@ -165,7 +280,17 @@ local function openCompose(defaultBoard)
     if ui.composeBoardWell then ui.composeBoardWell:SetText(st.composeBoard) end
     if ui.composeTitle then ui.composeTitle:SetText("") end
     if ui.composeBody then ui.composeBody:SetText("") end
-    if ui.composeStatus then ui.composeStatus:SetText("") end
+    if ui.composeStatus then
+        ui.composeStatus:SetText("")
+        local used, cap = budget()
+        if used >= cap then
+            ui.composeStatus:SetText(budgetFullText(cap))
+            K.Color(ui.composeStatus, Z.RED, 1)
+        elseif used >= cap - BUDGET_WARN then
+            ui.composeStatus:SetText(format("%d of %d scrolls + replies used in the last 14 days.", used, cap))
+            K.Color(ui.composeStatus, C.amber, 1)
+        end
+    end
     setMode("compose")
 end
 
@@ -239,7 +364,7 @@ local function paintFeed()
         seen[b] = true
         boardList[#boardList + 1] = { board = b, label = "s/" .. b }
     end
-    for _, info in ipairs(A.ListBoards("scrolls", DEFAULT_BOARDS)) do
+    for _, info in ipairs((app and app.ListBoards()) or {}) do
         if not seen[info.board] and #boardList < 9 then
             seen[info.board] = true
             boardList[#boardList + 1] = { board = info.board, label = "s/" .. info.board }
@@ -281,7 +406,7 @@ local function paintFeed()
         ch:SetSelected(st.sort == s.id)
     end
 
-    local posts = A.QueryPosts({ app = "scrolls", board = st.board, sort = st.sort, limit = 80 })
+    local posts = query({ board = st.board, sort = st.sort, limit = 80 })
     ui.feedCount:ClearAllPoints()
     ui.feedCount:SetPoint("RIGHT", ui.views.feed, "TOPRIGHT", -14, sortY - 11)
     ui.feedCount:SetText(#posts .. (#posts == 1 and " scroll" or " scrolls"))
@@ -298,13 +423,17 @@ local function paintFeed()
     for _, card in ipairs(ui.postCards) do card:Hide() end
     if #posts == 0 then
         ui.emptyCard:Show()
-        ui.emptyTitle:SetText(st.board == "all" and "No scrolls on the mesh yet" or ("Nothing in s/" .. st.board .. " yet"))
+        if not app then
+            ui.emptyTitle:SetText(notReadyText())
+        else
+            ui.emptyTitle:SetText(st.board == "all" and "No scrolls on the mesh yet" or ("Nothing in s/" .. st.board .. " yet"))
+        end
         ui.feedContent.SetContentHeight(190)
         return
     end
     ui.emptyCard:Hide()
 
-    local me = A.Identity().author
+    local me = myAuthor()
     local y = 8
     for i, p in ipairs(posts) do
         local c = acquirePostCard(ui.feedContent, i, W)
@@ -401,7 +530,7 @@ local function acquireCommentCard(parent, i)
         if ui.commentWell then ui.commentWell.edit:SetFocus() end
     end)
     c.delBtn:SetScript("OnClick", function()
-        if c.commentId then A.Delete(c.commentId); paintAll() end
+        if c.commentId and app then app.Delete(c.commentId); paintAll() end
     end)
 
     ui.commentCards[i] = c
@@ -411,7 +540,7 @@ end
 local function paintThread()
     if not ui.views.thread or not ui.views.thread:IsShown() then return end
     local W = Z.SW
-    local th = st.threadId and A.GetThread(st.threadId) or nil
+    local th = getThread(st.threadId)
     local post = th and th.post or nil
     for _, c in ipairs(ui.commentCards) do c:Hide() end
 
@@ -420,7 +549,7 @@ local function paintThread()
         return
     end
 
-    local me = A.Identity().author
+    local me = myAuthor()
     ui.threadHeaderBoard:SetText("s/" .. post.board)
 
     -- Configure top-right Delete (if own) or Mute (if other)
@@ -428,7 +557,7 @@ local function paintThread()
         ui.threadActionBtn.text:SetText("Delete")
         K.Color(ui.threadActionBtn.text, Z.RED, 1)
         ui.threadActionBtn:SetScript("OnClick", function()
-            A.Delete(post.id)
+            if app then app.Delete(post.id) end
             setMode("feed")
         end)
     else
@@ -490,6 +619,16 @@ local function paintThread()
     ui.commentSendBtn:SetPoint("LEFT", ui.commentWell, "RIGHT", 6, 0)
 
     local y = compY + 38 + 10
+    if st.commentStatus and st.commentStatus ~= "" then
+        ui.commentStatus:ClearAllPoints()
+        ui.commentStatus:SetPoint("TOPLEFT", ui.threadContent, "TOPLEFT", 14, -(compY + 38))
+        ui.commentStatus:SetText(st.commentStatus)
+        ui.commentStatus:Show()
+        y = y + textHeight(ui.commentStatus, st.commentStatus, Z.SW - 28, SIZE.label, 14) + 4
+    else
+        ui.commentStatus:SetText("")
+        ui.commentStatus:Hide()
+    end
     local comments = th.comments or {}
     ui.commentsHdr:ClearAllPoints()
     ui.commentsHdr:SetPoint("TOPLEFT", ui.threadContent, "TOPLEFT", 14, -y)
@@ -540,7 +679,7 @@ end
 --  View 3: Post Composer View
 -------------------------------------------------------------------------------
 local function submitPost()
-    local board = A.SanitizeSlug(ui.composeBoardWell.edit:GetText() or st.composeBoard, 20)
+    local board = normBoard(ui.composeBoardWell.edit:GetText() or st.composeBoard)
     if board == "" then board = "tavern" end
     local title = A.SanitizeText(ui.composeTitle.edit:GetText() or "", 110, false)
     local body = A.SanitizeText(ui.composeBody.edit:GetText() or "", 800, true)
@@ -549,14 +688,24 @@ local function submitPost()
         K.Color(ui.composeStatus, C.amber, 1)
         return
     end
-    local created, err = A.PublishPost({
-        app = "scrolls",
+    if not app then
+        ui.composeStatus:SetText(notReadyText())
+        K.Color(ui.composeStatus, Z.RED, 1)
+        return
+    end
+    local used, cap = budget()
+    if used >= cap then
+        ui.composeStatus:SetText(budgetFullText(cap))
+        K.Color(ui.composeStatus, Z.RED, 1)
+        return
+    end
+    local created, err = app.PublishPost({
         board = board,
         title = title,
         body = body,
     })
     if not created then
-        ui.composeStatus:SetText(tostring(err or "Could not publish"))
+        ui.composeStatus:SetText(errText(err))
         K.Color(ui.composeStatus, Z.RED, 1)
         return
     end
@@ -566,7 +715,7 @@ end
 
 local function paintCompose()
     if not ui.views.compose or not ui.views.compose:IsShown() then return end
-    local curBoard = A.SanitizeSlug(ui.composeBoardWell.edit:GetText() or st.composeBoard, 20)
+    local curBoard = normBoard(ui.composeBoardWell.edit:GetText() or st.composeBoard)
     for i, b in ipairs(DEFAULT_BOARDS) do
         if ui.composeChips[i] then ui.composeChips[i]:SetSelected(curBoard == b) end
     end
@@ -580,9 +729,14 @@ end
 local function paintMesh()
     if not ui.views.mesh or not ui.views.mesh:IsShown() then return end
     local s = A.Stats()
-    local id = A.Identity()
-    ui.meshIdTitle:SetText(format("%s  |cff5dcaa5@%s|r", id.shortAuthor, id.kid))
-    ui.meshIdSub:SetText("189-bit Schnorr keypair · Direct-verified")
+    local id = identity()
+    if id then
+        ui.meshIdTitle:SetText(format("%s  |cff5dcaa5@%s|r", id.shortAuthor, id.kid))
+        ui.meshIdSub:SetText("189-bit Schnorr keypair · Direct-verified")
+    else
+        ui.meshIdTitle:SetText("No identity yet")
+        ui.meshIdSub:SetText(notReadyText())
+    end
     ui.meshStatsLine1:SetText(format("%d items · %d key certs · digest %s", s.envelopes, s.certs, sub(s.digest or "", 1, 8)))
     ui.meshStatsLine2:SetText(format("TX %dB (%df) · RX %dB (%df) · %d blocked",
         s.bytesSent, s.framesSent, s.bytesRecv, s.framesRecv, (s.rejectedSig or 0) + (s.rejectedPoW or 0)))
@@ -802,22 +956,41 @@ local function buildApp(_, body, width)
     ui.replyTargetBtn = rtBtn
 
     local sendComment = function()
-        local txt = A.SanitizeText(ui.commentWell:GetText(), 420, true)
+        local txt = A.SanitizeText(ui.commentWell:GetText() or "", 420, true)
         if txt == "" or not st.threadId then return end
+        if not app then
+            st.commentStatus = notReadyText()
+            paintThread()
+            return
+        end
+        local used, cap = budget()
+        if used >= cap then
+            st.commentStatus = budgetFullText(cap)
+            paintThread()
+            return
+        end
         local parentId = st.replyParentId or st.threadId
-        local ok = A.PublishReply({
-            app = "scrolls",
+        local created, err = app.PublishReply({
             root = st.threadId,
             parent = parentId,
             body = txt,
         })
-        if ok then
-            ui.commentWell:SetText("")
-            ui.commentWell:Blur()
-            st.replyParentId = nil
-            st.replyParentWho = nil
+        if not created then
+            st.commentStatus = errText(err or "Could not send the reply")
             paintThread()
+            return
         end
+        local me = myAuthor()
+        if me then
+            local log = replyLog(me, A.Now() - select(2, limits()))
+            log[#log + 1] = Num(created.ts) or A.Now()
+        end
+        st.commentStatus = nil
+        ui.commentWell:SetText("")
+        ui.commentWell:Blur()
+        st.replyParentId = nil
+        st.replyParentWho = nil
+        paintThread()
     end
     ui.commentWell = K.Input(thContent, {
         width = width - 20 - 58, height = 32, maxLetters = 420,
@@ -825,6 +998,8 @@ local function buildApp(_, body, width)
     })
     ui.commentSendBtn = K.Button(thContent, "Send", "primary", { height = 32, onClick = sendComment })
     ui.commentSendBtn:SetWidth(52)
+    ui.commentStatus = K.Text(thContent, SIZE.label, Z.RED, "regular", { wrap = true, width = width - 28 })
+    ui.commentStatus:Hide()
     ui.commentsHdr = K.Text(thContent, SIZE.label, C.text2, "medium")
 
     -- 3. COMPOSE VIEW
@@ -898,13 +1073,21 @@ local function buildApp(_, body, width)
     mesh:Hide()
     ui.views.mesh = mesh
 
-    Z.Header(mesh, "AzNet Mesh", {
+    local mBar = Z.Header(mesh, "AzNet Mesh", {
         backLabel = "Feed",
         onBack = function() setMode("feed") end,
         rightLabel = "Sync",
         rightWidth = 54,
-        onRight = function() A.SyncNow(); A.Wire.Flush(); paintMesh() end,
+        onRight = function()
+            -- at most one manual sync per SYNC_DEBOUNCE seconds; SyncNow flushes the wire itself
+            local t = A.MonoTime()
+            if not st.lastSyncAt or t - st.lastSyncAt >= SYNC_DEBOUNCE then
+                if A.SyncNow() ~= nil then st.lastSyncAt = t end
+            end
+            paintMesh()
+        end,
     })
+    ui.meshSyncBtn = mBar.right
 
     local _, mContent = Z.Scroller(mesh, -41, 0)
     ui.meshContent = mContent
@@ -931,52 +1114,105 @@ end
 -------------------------------------------------------------------------------
 --  Real-Time AzNet Events -> Badges, Banner Notifications & Live Repaint
 -------------------------------------------------------------------------------
-local function mentionsPlayer(text)
-    if type(text) ~= "string" then return false end
-    local meShort = string.lower(A.Identity().shortAuthor or "")
-    if meShort == "" then return false end
-    return find(string.lower(text), "@" .. meShort, 1, true) ~= nil
+local function escapePattern(s)
+    return (gsub(s, "([%^%$%(%)%%%.%[%]%*%+%-%?])", "%%%1"))
 end
 
-A.On("post", function(env)
-    local me = A.Identity().author
-    if env.author ~= me and not A.IsMuted(env.author, env.kid) then
-        if not isAppVisible() then
+-- "@First" or "@First Last" (WoW Forever names), case-insensitive, as a whole word:
+-- "@Tester," and "@tester smith" match "Tester Smith"; "@Testerson" does not.
+-- Bytes >= 128 count as letters so "@Jos" never matches "@José".
+local NAME_END = "%f[^%w_\128-\255]"
+local function mentionsPlayer(text)
+    if type(text) ~= "string" or text == "" then return false end
+    local full = string.lower(myShort() or "")
+    if full == "" then return false end
+    local t = string.lower(text)
+    if find(t, "@" .. escapePattern(full) .. NAME_END) then return true end
+    local first = string.match(full, "^(%S+)%s")
+    return first ~= nil and find(t, "@" .. escapePattern(first) .. NAME_END) ~= nil
+end
+
+-- Event-driven repaints only mark the screen dirty; the pump below paints at
+-- most every REPAINT_EVERY seconds, so a sync burst of 50 items costs one paint.
+local dirty, widgetStale = false, true
+local function repaint()
+    widgetStale = true
+    if isAppVisible() then dirty = true end
+end
+
+local pump = CreateFrame("Frame")
+local pumpAcc, agoAcc = 0, 0
+pump:SetScript("OnUpdate", function(_, dt)
+    dt = Num(dt) or 0
+    pumpAcc, agoAcc = pumpAcc + dt, agoAcc + dt
+    if pumpAcc < REPAINT_EVERY then return end
+    pumpAcc = 0
+    if agoAcc >= 30 then agoAcc = 0; if isAppVisible() then dirty = true end end   -- refresh "2m"-style times
+    if not dirty then return end
+    dirty = false
+    if isAppVisible() then paintAll() end
+end)
+
+-- `v` is a flat PostView. Events also fire for our own posts and for old posts
+-- backfilled by sync, so only fresh posts from others raise a badge or toast.
+local function onPost(v)
+    if type(v) ~= "table" then return end
+    if v.author ~= myAuthor() and not A.IsMuted(v.author, v.kid) and isFresh(v) and not isAppVisible() then
+        st.unread = st.unread + 1
+        Z.SetBadge("scrolls", st.unread)
+        if db().notifyNewPosts or mentionsPlayer(v.title) or mentionsPlayer(v.body) then
+            local headline = (v.title and v.title ~= "") and v.title or snippet(v.body, 72)
+            Z.Notify("scrolls", "s/" .. tostring(v.board or "tavern"),
+                tostring(v.shortAuthor or A.ShortName(v.author)) .. ": " .. tostring(headline or ""), "book", { thread = v.id })
+        end
+    end
+    repaint()
+end
+
+-- `v` is a flat CommentView (root, parent, body, author, ...).
+local function onReply(v)
+    if type(v) ~= "table" then return end
+    local me = myAuthor()
+    if v.author ~= me and not A.IsMuted(v.author, v.kid) and isFresh(v) and not isAppVisible() then
+        local rootV = v.root and app and app.GetPost(v.root)
+        local parentV = v.parent and v.parent ~= v.root and app and app.GetItem(v.parent)
+        local repliesToMe = (me ~= nil and ((rootV and rootV.author == me) or (parentV and parentV.author == me)))
+            or mentionsPlayer(v.body)
+        if repliesToMe then
             st.unread = st.unread + 1
             Z.SetBadge("scrolls", st.unread)
-            if db().notifyNewPosts or mentionsPlayer(env.data and env.data.title) or mentionsPlayer(env.data and env.data.body) then
-                Z.Notify("scrolls", "s/" .. tostring(env.data and env.data.board or "tavern"),
-                    A.ShortName(env.author) .. ": " .. tostring(env.data and env.data.title or ""), "book", { thread = env.id })
+            if db().notifyReplies then
+                local board = rootV and rootV.board or "scrolls"
+                Z.Notify("scrolls", "Reply in s/" .. board,
+                    tostring(v.shortAuthor or A.ShortName(v.author)) .. ": " .. snippet(v.body, 72), "reply", { thread = v.root })
             end
         end
     end
-    if isAppVisible() then paintAll() end
-end)
-
-A.On("reply", function(env)
-    local me = A.Identity().author
-    if env.author ~= me and not A.IsMuted(env.author, env.kid) then
-        local d = env.data or {}
-        local rootEnv = d.root and A.Store.RawEnvelope(d.root)
-        local parentEnv = d.parent and A.Store.RawEnvelope(d.parent)
-        local repliesToMe = (rootEnv and rootEnv.author == me) or (parentEnv and parentEnv.author == me) or mentionsPlayer(d.body)
-        if not isAppVisible() then
-            if repliesToMe then
-                st.unread = st.unread + 1
-                Z.SetBadge("scrolls", st.unread)
-                if db().notifyReplies then
-                    local board = (rootEnv and rootEnv.data and rootEnv.data.board) or "scrolls"
-                    Z.Notify("scrolls", "Reply in s/" .. board, A.ShortName(env.author) .. ": " .. snippet(d.body, 72), "reply", { thread = d.root })
-                end
-            end
-        end
-    end
-    if isAppVisible() then paintAll() end
-end)
-
-for _, ev in ipairs({ "vote", "delete", "peer", "sync", "cert" }) do
-    A.On(ev, function() if isAppVisible() then paintAll() end end)
+    repaint()
 end
+
+-- Global (not app-scoped) events are safe to subscribe before ready.
+for _, ev in ipairs({ "peer", "sync", "cert", "mute" }) do
+    A.On(ev, repaint)
+end
+
+A.OnReady(function()
+    local h, err = A.RegisterApp({ id = APP_ID, name = "Scrolls", version = 1, boards = DEFAULT_BOARDS })
+    if not h then
+        appErr = tostring(err)
+        Z.failures["app scrolls aznet"] = appErr
+        repaint()
+        return
+    end
+    app = h
+    myId = A.Identity()
+    -- app-scoped: only "scrolls" items arrive here, never other AzNet apps'
+    app.On("post", onPost)
+    app.On("reply", onReply)
+    app.On("vote", repaint)
+    app.On("delete", repaint)
+    repaint()
+end)
 
 -------------------------------------------------------------------------------
 --  Register Scrolls + AzNet Settings on iZeroth (SDK v2)
@@ -994,18 +1230,34 @@ Z.RegisterApp({
         Z.SetBadge("scrolls", nil)
         paintAll()
     end,
+    OnHide = function()
+        -- clear keyboard focus when the app leaves the screen (iZeroth SDK guidance)
+        for _, box in ipairs({ ui.composeTitle, ui.composeBody, ui.composeBoardWell, ui.commentWell }) do
+            if box and box.Blur then box:Blur() end
+        end
+    end,
     OnOpen = function(payload)
         if type(payload) == "string" and payload ~= "" then
-            if A.GetPost(payload) then openThread(payload) else st.board = payload; setMode("feed") end
+            if app and app.GetPost(payload) then
+                openThread(payload)
+            else
+                -- not a known post: a board ("market", "s/Market"). Anything that looks like
+                -- a post id (mixed case, no s/ prefix) is ignored rather than becoming a board.
+                local b = boardFromLink(payload)
+                if b then st.board = b end
+                setMode("feed")
+            end
         elseif type(payload) == "table" then
-            if payload.thread and A.GetPost(payload.thread) then
+            if payload.thread and app and app.GetPost(payload.thread) then
                 openThread(payload.thread)
             elseif payload.mode == "mesh" then
                 setMode("mesh")
             elseif payload.mode == "compose" then
-                openCompose(payload.board)
+                local b = payload.board and normBoard(payload.board) or nil
+                openCompose(b and (b ~= "" and b or "tavern") or nil)
             elseif payload.board then
-                st.board = payload.board
+                local b = normBoard(payload.board)
+                st.board = b ~= "" and b or "all"
                 setMode("feed")
             end
         end
@@ -1028,23 +1280,31 @@ Z.RegisterApp({
         elseif dir == "right" and idx > 1 then st.sort = SORTS[idx - 1].id; paintFeed() end
     end,
     Widget = function()
-        local hot = A.QueryPosts({ app = "scrolls", sort = "hot", limit = 1 })[1]
-        if not hot then return nil end
-        return {
-            label = "s/" .. hot.board,
-            icon = "book",
-            color = CORAL,
-            title = hot.title ~= "" and hot.title or snippet(hot.body, 40),
-            text = format("%d pts · %d comments · by %s", hot.score, hot.replyCount, hot.shortAuthor),
-            payload = { thread = hot.id },
-        }
+        -- called once a second on the home screen: re-query only when a scrolls item
+        -- changed (widgetStale) or every WIDGET_EVERY seconds (hot rank decays with time)
+        local t = A.MonoTime()
+        if widgetStale or not st.widgetAt or t - st.widgetAt >= WIDGET_EVERY then
+            widgetStale = false
+            st.widgetAt = t
+            local hot = query({ sort = "hot", limit = 1 })[1]
+            st.widget = hot and {
+                label = "s/" .. hot.board,
+                icon = "book",
+                color = CORAL,
+                title = hot.title ~= "" and hot.title or snippet(hot.body, 40),
+                text = format("%d pts · %d comments · by %s", hot.score, hot.replyCount, hot.shortAuthor),
+                payload = { thread = hot.id },
+            } or nil
+        end
+        return st.widget
     end,
     settings = {
         { "Notify on replies & mentions", function() return db().notifyReplies end, function(v) db().notifyReplies = v end },
         { "Notify on every new scroll", function() return db().notifyNewPosts end, function(v) db().notifyNewPosts = v end },
-        { "AzNet mesh sync enabled", function() return A.DB().cfg.enabled end, function(v) A.DB().cfg.enabled = v end },
-        { "Friend & Battle.net bridge", function() return A.DB().cfg.friendBridge end, function(v) A.DB().cfg.friendBridge = v end },
-        { "City proximity beacons", function() return A.DB().cfg.yellBeacons end, function(v) A.DB().cfg.yellBeacons = v end },
+        -- AzNet-wide switches (public SDK; the setters refuse before AzNet is ready)
+        { "AzNet mesh sync enabled", function() return A.GetConfig().enabled end, function(v) A.SetEnabled(v and true or false) end },
+        { "Friend whisper sync", function() return A.GetConfig().whisperSync end, function(v) A.SetWhisperSync(v and true or false) end },
+        { "Friend & Battle.net bridge", function() return A.GetConfig().friendBridge end, function(v) A.SetFriendBridge(v and true or false) end },
     },
 })
 
@@ -1058,11 +1318,15 @@ App.SetSort = function(s) st.sort = s or "hot"; paintAll() end
 App.SetMode = setMode
 App.SubmitCompose = submitPost
 App.UI = ui
+App.Budget = budget                 -- used, cap
+App.MentionsPlayer = mentionsPlayer
 
 function App.State()
-    local posts = A.QueryPosts({ app = "scrolls", board = st.board, sort = st.sort, limit = 50 })
-    local th = st.threadId and A.GetThread(st.threadId) or nil
+    local posts = query({ board = st.board, sort = st.sort, limit = 50 })
+    local th = getThread(st.threadId)
     return {
+        ready = app ~= nil,
+        appError = appErr,
         mode = st.mode,
         board = st.board,
         sort = st.sort,

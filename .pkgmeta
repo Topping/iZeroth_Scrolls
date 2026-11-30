@@ -1,4 +1,4 @@
-﻿package-as: iZeroth_Scrolls
+package-as: iZeroth_Scrolls
 enable-nolib-creation: no
 
 required-dependencies:
@@ -10,3 +10,4 @@ ignore:
   - .gitignore
   - .pkgmeta
   - test
+  - package.json

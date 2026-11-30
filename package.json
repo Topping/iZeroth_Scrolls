@@ -1,0 +1,8 @@
+{
+  "name": "izeroth-scrolls-dev",
+  "private": true,
+  "description": "Dev-only test runner for iZeroth_Scrolls. Needs sibling checkouts ../AzNet (with npm install) and ../iZeroth.",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

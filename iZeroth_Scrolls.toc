@@ -7,6 +7,7 @@
 ## Category-enUS: Chat & Communication
 ## X-Category: Chat & Communication
 ## X-Website: https://github.com/Topping/iZeroth_Scrolls
+## X-Curse-Project-ID: 1847383
 ## Dependencies: iZeroth, AzNet
 ## SavedVariables: iZerothScrollsDB
 
